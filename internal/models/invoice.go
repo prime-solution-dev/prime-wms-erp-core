@@ -104,6 +104,8 @@ type InvoiceItem struct {
 	PriceListUnit          float64    `json:"price_list_unit"`
 	DocumentDate           *time.Time `json:"document_date"`
 	InvoiceTotalAmount     float64    `gorm:"-" json:"invoice_total_amount"`
+	BatchNo                string     `json:"batch_no"`
+	SerialNo               string     `json:"serial_no"`
 }
 
 func (InvoiceItem) TableName() string { return "invoice_item" }
