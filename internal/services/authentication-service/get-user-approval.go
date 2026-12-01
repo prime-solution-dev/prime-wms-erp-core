@@ -31,6 +31,7 @@ type UserApprovalDataResult struct {
 	ModuleItemName       string                           `json:"module_item_name"`
 	ModuleItemSection    string                           `json:"module_item_section"`
 	ModuleItemSubSection string                           `json:"module_item_sub_section"`
+	DocumentCodes        []string                         `json:"document_codes"`
 	CondRangeMin         *int                             `json:"cond_range_min"`
 	Active               bool                             `json:"active"`
 	AutoApprove          bool                             `json:"auto_approve"`
@@ -53,7 +54,7 @@ func GetUserApproval(ctx context.Context, requestData map[string]interface{}) (G
 
 	jsonData, err := json.Marshal(requestData)
 	if err != nil {
-		errors.New("Error marshalling data :")
+		return GetUserApprovalResponse{}, errors.New("Error marshalling data :")
 	}
 
 	reqHttp, err := utils.NewRequest(ctx, "POST", os.Getenv("base_url_authorization")+"/author/get-user-approval", bytes.NewBuffer(jsonData))
