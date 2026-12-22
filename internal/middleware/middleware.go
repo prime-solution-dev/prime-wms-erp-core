@@ -8,6 +8,7 @@ import "github.com/gin-gonic/gin"
 // ว่า user ยังว่างอยู่ตอนนั้น ที่นี่ต้องให้ Auth ทำงานก่อน เพื่อให้ inbound log บันทึก user จริงของ
 // คนเรียก ไม่ใช่ค่าว่าง (AuthMiddleware ไม่เคย abort ทุก route จึงยังได้ log เสมอ)
 func RegisterMiddlewares(ctx *gin.Engine) {
+	ctx.Use(MetricsMiddleware())
 	ctx.Use(CORSMiddleware())
 	ctx.Use(AuthMiddleware())
 	ctx.Use(RequestLogMiddleware())
