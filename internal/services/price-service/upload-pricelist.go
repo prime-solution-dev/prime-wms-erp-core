@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"prime-erp-core/internal/db"
+	"prime-erp-core/internal/requestcontext"
 	"prime-erp-core/internal/utils"
 
 	"github.com/google/uuid"
@@ -45,6 +47,9 @@ type CreatePricelistRequest struct {
 	// ReplaceAll wipes every price list row of the (company_code, site_code)
 	// pairs present in Groups before inserting, inside the same transaction.
 	ReplaceAll bool
+	// InsertOnly rejects the whole upload when a subgroup_code already belongs
+	// to another row, instead of upserting over it.
+	InsertOnly bool
 }
 
 // PriceListFormulaCreateDTO is the master formula row from the
@@ -216,8 +221,33 @@ func UploadPricelistMultipart(ctx context.Context, input utils.MultipartInput) (
 	// replace_all=true wipes the existing price list of every (company_code,
 	// site_code) in the file before inserting, in the same transaction.
 	req.ReplaceAll = parseBoolLoose(formValue(input.Form, "replace_all"))
+	req.InsertOnly = parseBoolLoose(formValue(input.Form, "insert_only"))
+	fillBlankUser(req, requestcontext.GetUserOrDefault(ctx))
 
 	return CreatePricelist(gormx, *req)
+}
+
+// fillBlankUser puts the token user where the workbook left create_by /
+// update_by blank; a value from the file wins.
+func fillBlankUser(req *CreatePricelistRequest, user string) {
+	fill := func(s *string) {
+		if *s == "" {
+			*s = user
+		}
+	}
+	for i := range req.Groups {
+		fill(&req.Groups[i].CreateBy)
+		fill(&req.Groups[i].UpdateBy)
+	}
+	for i := range req.Terms {
+		fill(&req.Terms[i].CreateBy)
+	}
+	for i := range req.Extras {
+		fill(&req.Extras[i].CreateBy)
+	}
+	for i := range req.SubGroups {
+		fill(&req.SubGroups[i].CreateBy)
+	}
 }
 
 func CreatePricelist(gormx *gorm.DB, req CreatePricelistRequest) (*CreatePricelistResponse, error) {
@@ -714,36 +744,40 @@ func CreatePricelist(gormx *gorm.DB, req CreatePricelistRequest) (*CreatePriceli
 				deduplicatedSubRecs = append(deduplicatedSubRecs, rec)
 			}
 
+			onConflict := clause.OnConflict{
+				Columns: []clause.Column{
+					{Name: "subgroup_code"},
+				},
+				DoUpdates: clause.Assignments(map[string]interface{}{
+					"subgroup_key":                  gorm.Expr("COALESCE(NULLIF(excluded.subgroup_key, ''), price_list_sub_group.subgroup_key)"),
+					"is_trading":                    gorm.Expr("excluded.is_trading"),
+					"price_unit":                    gorm.Expr("COALESCE(NULLIF(excluded.price_unit, 0), price_list_sub_group.price_unit)"),
+					"extra_price_unit":              gorm.Expr("COALESCE(NULLIF(excluded.extra_price_unit, 0), price_list_sub_group.extra_price_unit)"),
+					"total_net_price_unit":          gorm.Expr("COALESCE(NULLIF(excluded.total_net_price_unit, 0), price_list_sub_group.total_net_price_unit)"),
+					"price_weight":                  gorm.Expr("COALESCE(NULLIF(excluded.price_weight, 0), price_list_sub_group.price_weight)"),
+					"extra_price_weight":            gorm.Expr("COALESCE(NULLIF(excluded.extra_price_weight, 0), price_list_sub_group.extra_price_weight)"),
+					"term_price_weight":             gorm.Expr("COALESCE(NULLIF(excluded.term_price_weight, 0), price_list_sub_group.term_price_weight)"),
+					"total_net_price_weight":        gorm.Expr("COALESCE(NULLIF(excluded.total_net_price_weight, 0), price_list_sub_group.total_net_price_weight)"),
+					"before_price_unit":             gorm.Expr("COALESCE(NULLIF(excluded.before_price_unit, 0), price_list_sub_group.before_price_unit)"),
+					"before_extra_price_unit":       gorm.Expr("COALESCE(NULLIF(excluded.before_extra_price_unit, 0), price_list_sub_group.before_extra_price_unit)"),
+					"before_term_price_unit":        gorm.Expr("COALESCE(NULLIF(excluded.before_term_price_unit, 0), price_list_sub_group.before_term_price_unit)"),
+					"before_total_net_price_unit":   gorm.Expr("COALESCE(NULLIF(excluded.before_total_net_price_unit, 0), price_list_sub_group.before_total_net_price_unit)"),
+					"before_price_weight":           gorm.Expr("COALESCE(NULLIF(excluded.before_price_weight, 0), price_list_sub_group.before_price_weight)"),
+					"before_extra_price_weight":     gorm.Expr("COALESCE(NULLIF(excluded.before_extra_price_weight, 0), price_list_sub_group.before_extra_price_weight)"),
+					"before_term_price_weight":      gorm.Expr("COALESCE(NULLIF(excluded.before_term_price_weight, 0), price_list_sub_group.before_term_price_weight)"),
+					"before_total_net_price_weight": gorm.Expr("COALESCE(NULLIF(excluded.before_total_net_price_weight, 0), price_list_sub_group.before_total_net_price_weight)"),
+					"effective_date":                gorm.Expr("COALESCE(excluded.effective_date, price_list_sub_group.effective_date)"),
+					"remark":                        gorm.Expr("COALESCE(NULLIF(excluded.remark, ''), price_list_sub_group.remark)"),
+					"udf_json":                      gorm.Expr("COALESCE(excluded.udf_json, price_list_sub_group.udf_json)"),
+					"update_by":                     gorm.Expr("COALESCE(NULLIF(excluded.update_by, ''), price_list_sub_group.update_by)"),
+					"update_dtm":                    gorm.Expr("excluded.update_dtm"),
+				}),
+			}
+			if req.InsertOnly {
+				onConflict = clause.OnConflict{Columns: onConflict.Columns, DoNothing: true}
+			}
 			if err := tx.Table("price_list_sub_group").
-				Clauses(clause.OnConflict{
-					Columns: []clause.Column{
-						{Name: "subgroup_code"},
-					},
-					DoUpdates: clause.Assignments(map[string]interface{}{
-						"subgroup_key":                  gorm.Expr("COALESCE(NULLIF(excluded.subgroup_key, ''), price_list_sub_group.subgroup_key)"),
-						"is_trading":                    gorm.Expr("excluded.is_trading"),
-						"price_unit":                    gorm.Expr("COALESCE(NULLIF(excluded.price_unit, 0), price_list_sub_group.price_unit)"),
-						"extra_price_unit":              gorm.Expr("COALESCE(NULLIF(excluded.extra_price_unit, 0), price_list_sub_group.extra_price_unit)"),
-						"total_net_price_unit":          gorm.Expr("COALESCE(NULLIF(excluded.total_net_price_unit, 0), price_list_sub_group.total_net_price_unit)"),
-						"price_weight":                  gorm.Expr("COALESCE(NULLIF(excluded.price_weight, 0), price_list_sub_group.price_weight)"),
-						"extra_price_weight":            gorm.Expr("COALESCE(NULLIF(excluded.extra_price_weight, 0), price_list_sub_group.extra_price_weight)"),
-						"term_price_weight":             gorm.Expr("COALESCE(NULLIF(excluded.term_price_weight, 0), price_list_sub_group.term_price_weight)"),
-						"total_net_price_weight":        gorm.Expr("COALESCE(NULLIF(excluded.total_net_price_weight, 0), price_list_sub_group.total_net_price_weight)"),
-						"before_price_unit":             gorm.Expr("COALESCE(NULLIF(excluded.before_price_unit, 0), price_list_sub_group.before_price_unit)"),
-						"before_extra_price_unit":       gorm.Expr("COALESCE(NULLIF(excluded.before_extra_price_unit, 0), price_list_sub_group.before_extra_price_unit)"),
-						"before_term_price_unit":        gorm.Expr("COALESCE(NULLIF(excluded.before_term_price_unit, 0), price_list_sub_group.before_term_price_unit)"),
-						"before_total_net_price_unit":   gorm.Expr("COALESCE(NULLIF(excluded.before_total_net_price_unit, 0), price_list_sub_group.before_total_net_price_unit)"),
-						"before_price_weight":           gorm.Expr("COALESCE(NULLIF(excluded.before_price_weight, 0), price_list_sub_group.before_price_weight)"),
-						"before_extra_price_weight":     gorm.Expr("COALESCE(NULLIF(excluded.before_extra_price_weight, 0), price_list_sub_group.before_extra_price_weight)"),
-						"before_term_price_weight":      gorm.Expr("COALESCE(NULLIF(excluded.before_term_price_weight, 0), price_list_sub_group.before_term_price_weight)"),
-						"before_total_net_price_weight": gorm.Expr("COALESCE(NULLIF(excluded.before_total_net_price_weight, 0), price_list_sub_group.before_total_net_price_weight)"),
-						"effective_date":                gorm.Expr("COALESCE(excluded.effective_date, price_list_sub_group.effective_date)"),
-						"remark":                        gorm.Expr("COALESCE(NULLIF(excluded.remark, ''), price_list_sub_group.remark)"),
-						"udf_json":                      gorm.Expr("COALESCE(excluded.udf_json, price_list_sub_group.udf_json)"),
-						"update_by":                     gorm.Expr("COALESCE(NULLIF(excluded.update_by, ''), price_list_sub_group.update_by)"),
-						"update_dtm":                    gorm.Expr("excluded.update_dtm"),
-					}),
-				}).
+				Clauses(onConflict).
 				CreateInBatches(deduplicatedSubRecs, batchSize).Error; err != nil {
 				return err
 			}
@@ -776,6 +810,24 @@ func CreatePricelist(gormx *gorm.DB, req CreatePricelistRequest) (*CreatePriceli
 
 				for _, sg := range actualSubGroups {
 					subGroupCodeToID[sg.SubGroupCode] = sg.ID
+				}
+			}
+
+			// DO NOTHING left the other row in place, so its id differs from ours.
+			if req.InsertOnly {
+				var taken []string
+				for _, rec := range deduplicatedSubRecs {
+					code := rec["subgroup_code"].(string)
+					if subGroupCodeToID[code] != rec["id"].(uuid.UUID) {
+						taken = append(taken, code)
+					}
+				}
+				if len(taken) > 0 {
+					slices.Sort(taken)
+					for i, code := range taken {
+						taken[i] = fmt.Sprintf("%q", code)
+					}
+					return fmt.Errorf("subgroup_code %s already exists in the system.", strings.Join(taken, ", "))
 				}
 			}
 
