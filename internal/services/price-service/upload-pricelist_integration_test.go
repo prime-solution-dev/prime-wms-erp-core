@@ -3,13 +3,21 @@
 package priceService
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"os"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"prime-erp-core/internal/db"
+	"prime-erp-core/internal/requestcontext"
+	"prime-erp-core/internal/utils"
 
 	"github.com/google/uuid"
 	tc "github.com/testcontainers/testcontainers-go"
@@ -535,5 +543,193 @@ func TestCreatePricelist_PersistsGroupSeq(t *testing.T) {
 	upload("3", false)
 	if got := seqOf(); got == nil || *got != 3 {
 		t.Fatalf("seq after update = %v, want 3", got)
+	}
+}
+
+// oneSubGroup is a workbook with a single group + subgroup and no create_by column.
+func oneSubGroup(group, code, pg2 string) sheets {
+	sh := baseSheets()
+	sh["price_list_group"] = groupSheet(
+		[]string{testCompany, testSite, group, "name", "THB", "2026-01-01", "18.5", "18.5", "PG01_1"},
+	)
+	sh["price_list_sub_group"] = subGroupSheet(
+		[]string{testCompany, testSite, group, code, "PG01_1", pg2},
+	)
+	sh["formulas_map"] = append(sh["formulas_map"], []string{code, "FM-1", "FM-2"})
+	return sh
+}
+
+func insertOnlyRequest(t *testing.T, sh sheets) CreatePricelistRequest {
+	t.Helper()
+	req, err := buildCreatePricelistRequestFromExcel(buildXlsx(t, sh))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	req.InsertOnly = true
+	return *req
+}
+
+// subGroupSnapshot captures the row, its keys and its formula mappings.
+func subGroupSnapshot(t *testing.T, gormx *gorm.DB, code string) string {
+	t.Helper()
+	var out string
+	err := gormx.Raw(`SELECT concat(
+		(SELECT to_jsonb(s)::text FROM price_list_sub_group s WHERE subgroup_code = @code),
+		(SELECT string_agg(k.id::text || k.code || k.value, ',' ORDER BY k.seq) FROM price_list_sub_group_key k
+			JOIN price_list_sub_group s ON s.id = k.sub_group_id WHERE s.subgroup_code = @code),
+		(SELECT string_agg(m.id::text || m.price_list_formulas_code, ',' ORDER BY m.price_list_formulas_code)
+			FROM price_list_subgroup_formulas_map m WHERE m.price_list_subgroup_code = @code))`,
+		sql.Named("code", code)).Scan(&out).Error
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	return out
+}
+
+func mustCreate(t *testing.T, gormx *gorm.DB, req CreatePricelistRequest) *CreatePricelistResponse {
+	t.Helper()
+	resp, err := CreatePricelist(gormx, req)
+	if err != nil {
+		t.Fatalf("CreatePricelist: %v", err)
+	}
+	return resp
+}
+
+func TestCreatePricelist_InsertOnly(t *testing.T) {
+	gormx := openTestDB(t)
+	truncateAll(t, gormx)
+	uploadFullSheets(t, gormx, false)
+
+	if resp := mustCreate(t, gormx, insertOnlyRequest(t, oneSubGroup("G1", "SG09", "PG02_9"))); resp.ResponseCode != 0 {
+		t.Fatalf("new code: %s", resp.Message)
+	}
+
+	before := subGroupSnapshot(t, gormx, "SG01")
+	sh := oneSubGroup("G1", "SG02", "PG02_8")
+	sh["price_list_sub_group"] = append(sh["price_list_sub_group"],
+		[]string{testCompany, testSite, "G1", "SG01", "PG01_2", "PG02_7"},
+		[]string{testCompany, testSite, "G1", "SG10", "PG01_2", "PG02_6"},
+	)
+	resp := mustCreate(t, gormx, insertOnlyRequest(t, sh))
+	want := `subgroup_code "SG01", "SG02" already exists in the system.`
+	if resp.ResponseCode != 1 || resp.Message != want {
+		t.Fatalf("existing code: %d %q, want 1 %q", resp.ResponseCode, resp.Message, want)
+	}
+	if after := subGroupSnapshot(t, gormx, "SG01"); after != before {
+		t.Errorf("existing row changed:\n before %s\n after  %s", before, after)
+	}
+	if n := count(t, gormx, "price_list_sub_group"); n != 3 {
+		t.Errorf("sub groups = %d, want 3 (SG10 rolled back)", n)
+	}
+
+	// without insert_only the same file still upserts
+	req := insertOnlyRequest(t, sh)
+	req.InsertOnly = false
+	if resp := mustCreate(t, gormx, req); resp.ResponseCode != 0 {
+		t.Fatalf("upsert: %s", resp.Message)
+	}
+	if after := subGroupSnapshot(t, gormx, "SG01"); after == before {
+		t.Errorf("upsert did not update SG01")
+	}
+}
+
+func TestCreatePricelist_InsertOnlyConcurrent(t *testing.T) {
+	gormx := openTestDB(t)
+	truncateAll(t, gormx)
+	uploadFullSheets(t, gormx, false) // master formulas FM-1 / FM-2
+
+	// SHARE lock lets both uploads read but parks their sub_group inserts, so
+	// they are guaranteed to be in flight together.
+	blocker := gormx.Begin()
+	defer blocker.Rollback()
+	if err := blocker.Exec("LOCK TABLE price_list_sub_group IN SHARE MODE").Error; err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+
+	reqs := []CreatePricelistRequest{
+		insertOnlyRequest(t, oneSubGroup("GA", "SG09", "PG02_A")),
+		insertOnlyRequest(t, oneSubGroup("GB", "SG09", "PG02_B")),
+	}
+	resps := make([]*CreatePricelistResponse, len(reqs))
+	var wg sync.WaitGroup
+	for i := range reqs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resps[i], _ = CreatePricelist(gormx, reqs[i])
+		}()
+	}
+
+	var waiting int64
+	for deadline := time.Now().Add(10 * time.Second); waiting < 2; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("uploads waiting on lock = %d, want 2", waiting)
+		}
+		gormx.Raw("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&waiting)
+	}
+	blocker.Rollback()
+	wg.Wait()
+
+	winner := 0
+	if resps[0].ResponseCode != 0 {
+		winner = 1
+	}
+	loser := resps[1-winner]
+	want := `subgroup_code "SG09" already exists in the system.`
+	if resps[winner].ResponseCode != 0 || loser.ResponseCode != 1 || loser.Message != want {
+		t.Fatalf("want exactly one success: %+v / %+v", resps[0], resps[1])
+	}
+
+	var values []string
+	gormx.Raw(`SELECT k.value FROM price_list_sub_group_key k JOIN price_list_sub_group s ON s.id = k.sub_group_id
+		WHERE s.subgroup_code = 'SG09' ORDER BY k.seq`).Scan(&values)
+	wantValues := []string{"PG01_1", []string{"PG02_A", "PG02_B"}[winner]}
+	if !slices.Equal(values, wantValues) {
+		t.Errorf("keys = %v, want winner's %v", values, wantValues)
+	}
+}
+
+func TestUploadPricelistMultipart_FillsUserAndParsesInsertOnly(t *testing.T) {
+	gormx := openTestDB(t)
+	truncateAll(t, gormx)
+	uploadFullSheets(t, gormx, false)
+
+	upload := func(user string) *CreatePricelistResponse {
+		t.Helper()
+		body := &bytes.Buffer{}
+		w := multipart.NewWriter(body)
+		part, err := w.CreateFormFile("files", "p.xlsx")
+		if err != nil {
+			t.Fatalf("form file: %v", err)
+		}
+		if _, err := io.Copy(part, buildXlsx(t, oneSubGroup("G9", "SG09", "PG02_9"))); err != nil {
+			t.Fatalf("copy: %v", err)
+		}
+		_ = w.WriteField("insert_only", "true")
+		_ = w.Close()
+		form, err := multipart.NewReader(body, w.Boundary()).ReadForm(1 << 20)
+		if err != nil {
+			t.Fatalf("read form: %v", err)
+		}
+		resp, err := UploadPricelistMultipart(requestcontext.WithUser(context.Background(), user),
+			utils.MultipartInput{Files: form.File, Form: form.Value})
+		if err != nil {
+			t.Fatalf("upload: %v", err)
+		}
+		return resp.(*CreatePricelistResponse)
+	}
+
+	if resp := upload("alice"); resp.ResponseCode != 0 {
+		t.Fatalf("first upload: %s", resp.Message)
+	}
+	if resp := upload("bob"); resp.ResponseCode != 1 {
+		t.Fatalf("second upload accepted despite insert_only")
+	}
+	var got string
+	gormx.Raw(`SELECT concat_ws('|', g.create_by, g.update_by, s.create_by, s.update_by)
+		FROM price_list_sub_group s JOIN price_list_group g ON g.id = s.price_list_group_id
+		WHERE s.subgroup_code = 'SG09'`).Scan(&got)
+	if got != "alice|alice|alice|alice" {
+		t.Errorf("create_by/update_by = %q", got)
 	}
 }
