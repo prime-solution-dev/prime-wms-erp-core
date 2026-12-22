@@ -689,6 +689,52 @@ func TestCreatePricelist_InsertOnlyConcurrent(t *testing.T) {
 	}
 }
 
+// Codes must be inserted in one fixed order, or two uploads sharing codes can
+// deadlock. While the upload waits on MC050 it must not hold any later code yet.
+func TestCreatePricelist_InsertsSubGroupsInCodeOrder(t *testing.T) {
+	gormx := openTestDB(t)
+	truncateAll(t, gormx)
+	uploadFullSheets(t, gormx, false) // master formulas FM-1 / FM-2
+	sh := oneSubGroup("GA", "MC000", "PG02_0")
+	for i := 1; i < 100; i++ {
+		sh["price_list_sub_group"] = append(sh["price_list_sub_group"],
+			[]string{testCompany, testSite, "GA", fmt.Sprintf("MC%03d", i), "PG01_1", fmt.Sprintf("PG02_%d", i)})
+	}
+	req := insertOnlyRequest(t, sh)
+
+	const insertCodes = `INSERT INTO price_list_sub_group (id, subgroup_code)
+		SELECT gen_random_uuid(), 'MC' || lpad(n::text, 3, '0') FROM generate_series(?::int, ?::int) n`
+	blocker := gormx.Begin()
+	defer blocker.Rollback()
+	if err := blocker.Exec(insertCodes, 50, 50).Error; err != nil {
+		t.Fatalf("blocker: %v", err)
+	}
+	done := make(chan *CreatePricelistResponse, 1)
+	go func() {
+		resp, _ := CreatePricelist(gormx, req)
+		done <- resp
+	}()
+	var waiting int64
+	for deadline := time.Now().Add(10 * time.Second); waiting < 1; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("upload never waited on MC050")
+		}
+		gormx.Raw("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").Scan(&waiting)
+	}
+
+	probe := gormx.Begin()
+	probe.Exec("SET LOCAL lock_timeout = '500ms'")
+	err := probe.Exec(insertCodes, 51, 99).Error
+	probe.Rollback()
+	blocker.Rollback()
+	if resp := <-done; resp.ResponseCode != 0 {
+		t.Errorf("upload after release: %s", resp.Message)
+	}
+	if err != nil {
+		t.Errorf("a code after MC050 was inserted first: %v", err)
+	}
+}
+
 func TestUploadPricelistMultipart_FillsUserAndParsesInsertOnly(t *testing.T) {
 	gormx := openTestDB(t)
 	truncateAll(t, gormx)
