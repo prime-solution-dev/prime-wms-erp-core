@@ -166,8 +166,8 @@ github.com/power-devops/perfstat v0.0.0-20240221224432-82ca36839d55 h1:o4JXh1EVt
 github.com/power-devops/perfstat v0.0.0-20240221224432-82ca36839d55/go.mod h1:OmDBASR4679mdNQnz2pUhc2G8CO2JrUAVFDRBDP/hJE=
 github.com/pressly/goose/v3 v3.26.0 h1:KJakav68jdH0WDvoAcj8+n61WqOIaPGgH0bJWS6jpmM=
 github.com/pressly/goose/v3 v3.26.0/go.mod h1:4hC1KrritdCxtuFsqgs1R4AU5bWtTAf+cnWvfhf2DNY=
-github.com/prime-solution-dev/prime-service-x v0.1.5 h1:CMSbdK3rctR/FdemtB/MxCZVzxK3whMOFoH2rJ7m/5Q=
-github.com/prime-solution-dev/prime-service-x v0.1.5/go.mod h1:sOOAYDbX/lGSSSF/lbJzZ2maVCBDdgKyBfgLSvOa7/8=
+github.com/prime-solution-dev/prime-service-x v0.1.6-0.20261229080306-1b64a4872701 h1:hOQRjZ5QZG3k41Q4Z55tdGKYmbq88th/ZJ23G0nDKQg=
+github.com/prime-solution-dev/prime-service-x v0.1.6-0.20261229080306-1b64a4872701/go.mod h1:sOOAYDbX/lGSSSF/lbJzZ2maVCBDdgKyBfgLSvOa7/8=
 github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
 github.com/quic-go/quic-go v0.59.0 h1:OLJkp1Mlm/aS7dpKgTc6cnpynnD2Xg7C1pwL6vy/SAw=
