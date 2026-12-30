@@ -2,6 +2,7 @@ package priceService
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -310,5 +311,26 @@ func TestParse_ExtraKeysBindToOwnRow(t *testing.T) {
 		if got[0].Code != "PG01" || got[0].Value != "PG01_8" || got[1].Code != "PG02" || got[1].Value != "PG02_17" {
 			t.Errorf("extra RowNo %d คีย์ผิด: %+v", e.RowNo, got)
 		}
+	}
+}
+
+func TestFillBlankUser(t *testing.T) {
+	req := &CreatePricelistRequest{
+		Groups:    []PriceListGroupCreateDTO{{}, {CreateBy: "file-c", UpdateBy: "file-u"}},
+		Terms:     []PriceListGroupTermCreateDTO{{}, {CreateBy: "file-c"}},
+		Extras:    []PriceListGroupExtraCreateDTO{{}, {CreateBy: "file-c"}},
+		SubGroups: []PriceListSubGroupCreateDTO{{}, {CreateBy: "file-c"}},
+	}
+	fillBlankUser(req, "jwt")
+
+	got := []string{
+		req.Groups[0].CreateBy, req.Groups[0].UpdateBy, req.Terms[0].CreateBy,
+		req.Extras[0].CreateBy, req.SubGroups[0].CreateBy,
+		req.Groups[1].CreateBy, req.Groups[1].UpdateBy, req.Terms[1].CreateBy,
+		req.Extras[1].CreateBy, req.SubGroups[1].CreateBy,
+	}
+	want := []string{"jwt", "jwt", "jwt", "jwt", "jwt", "file-c", "file-u", "file-c", "file-c", "file-c"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
