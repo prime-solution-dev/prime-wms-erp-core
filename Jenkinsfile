@@ -118,13 +118,26 @@ EOF
     }
 }
 
-stage('Build Docker Image') {
+        stage('Build Docker Image') {
             steps {
-                script {
-                    echo 'Building Docker image on remote server...'
-                    sh """ssh -i ${SSH_KEY_PATH} ${REMOTE_USER}@${REMOTE_HOST} \\
-                    'cd ${REPO_NAME} && docker build --no-cache -t  ${IMAGE_NAME}:latest .'"""
-                }
+            withCredentials([string(credentialsId: 'GITTOKEN', variable: 'GIT_TOKEN')]) {
+                sh '''
+                    set +x
+                    set -eu
+                    test -n "$GIT_TOKEN"
+                    printf '%s\\n' "$GIT_TOKEN" |
+                    ssh -T -o BatchMode=yes -i "$SSH_KEY_PATH" "$REMOTE_USER@$REMOTE_HOST" "
+                        set -eu
+                        cd '$REPO_NAME'
+                        IFS= read -r GIT_TOKEN
+                        export GIT_TOKEN
+                        DOCKER_BUILDKIT=1 docker build --no-cache \\
+                            --secret id=github_token,env=GIT_TOKEN \\
+                            -f 'Dockerfile' \\
+                            -t '$IMAGE_NAME:latest' .
+                    "
+                '''
+            }
             }
         }
         stage('Stop and Remove Old Container') {
